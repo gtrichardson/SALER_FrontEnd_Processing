@@ -1,0 +1,11 @@
+# TTLs from a digital-input card 
+
+#   python -m saler_monitor.mock --ttl-format pxie6535 ...
+#   python -m saler_monitor --config config/practice.toml --config config/ttl_pxie6535.toml ...
+# Until we have a real log, these are TO-Do: 
+
+[daq]
+laser_file = "DIO_A"
+beam_gate_file = "DIO_A"            # both TTLs are lines in the same file
+laser_line = "port0/line0"
+beam_gate_line = "port0/line1"

@@ -1,0 +1,21 @@
+# Overrides for the DAQ, as we saw it in ExampleData (2026-12-02, first cooldown):
+#   20261202-pxie4311slot4-0-31-1mhz-run1.tdms   (one file per card, 32 inputs each)
+# The raw data are int32 with a per-channel linear scale,
+# and the monitor reads that scale from each channel. To use it:
+#   python -m saler_monitor --config config/pxie4311.toml --data-dir <DAQ output dir>
+
+[daq]
+# The role is the card's slot, so files that differ only in the slot belong to one set (one run).
+# 'rate' gives the sample rate from the file name.
+file_pattern = '^(?P<prefix>\d{8})-pxie4311(?P<role>slot\d+)-(?P<chans>\d+(?:-\d+)?)-(?P<rate>\d+(?:\.\d+)?[kKmMgG]?[hH]z)-(?P<run>run\d+)$'
+signal_files = ["slot4", "slot6"]      # slot4 -> ch 0-31, slot6 -> ch 32-63 
+laser_file = ""                        # TODO: Need to finalize laser TTL scheme
+beam_gate_file = ""                    # TDO: Need to finalize beam TTL scheme
+signal_dtype = "int32"
+
+adapter_board = "v2"
+adc_saturation_counts = "auto"         
+sample_rate_hz = 1_000_000             # last resort, if neither the file properties nor the name give the rate
+
+[processing]
+default_decay_time_us = 70.0           # RC-feedback preamp decay ... Seems to be what we saw most in the STJs

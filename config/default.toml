@@ -1,0 +1,80 @@
+# SALER online monitor: default configuration.
+# Times are given in microseconds or seconds, so they don't depend on the sample rate.
+# The defaults match the offline analysis.
+
+[daq]
+data_dir = "live_data"                 # folder the DAQ writes its TDMS files into (relative to the project dir)
+sample_rate_hz = 1_250_000             # only used if the TDMS file has no 'sample_rate_hz'/'wf_increment' property
+adc_volts_per_count = 0.00030517578125 # 10 V / 2^15 (±10 V int16). A file property of the same name overrides this
+# Regex on the file stem. Its 'role' group names the file's role, and files that differ only in the role form one set.
+# Optional groups are 'prefix' (time stamp YYYYmmdd-HHMMSS[.ffffff]) and 'rate' (e.g. 1mhz). See config/pxie4311.toml.
+file_pattern = '^(?P<prefix>\d{8}-\d{6}(?:\.\d+)?)_(?P<role>.+)$'
+signal_files = ["Sig_A", "Sig_B"]      # file roles in channel order (Sig_A -> ch 0-31, Sig_B -> ch 32-63)
+laser_file = "Laser_A"                 # laser trigger TTL (int8)
+beam_gate_file = "Beam_A"              # beam-on gate TTL (int8, 1 = beam on). TODO: Need to finalize beam TTL scheme
+laser_line = ""                        # channel of the TTL file to use, by name suffix (e.g. "port0/line0").
+beam_gate_line = ""                    # "" = the file's first channel
+signal_dtype = "int16"                 # fallbacks for when a file has no usable metadata
+ttl_dtype = "int8"
+channels_per_signal_file = 32
+adc_saturation_counts = "auto"         # "auto" (the ADC's limits), a number N (= ±N), or [low, high]
+drop_flat_inputs = false              # if true, inputs exactly constant at a run's start aren't plotted or analysed
+adapter_board = "v2"                   # DAQ adapter PCB: "v2", or the older "v1"
+input_map = {}                         # explicit wiring that replaces adapter_board: {"<ai index>" = channel, or [channel, sign]}.
+                                       # Unlisted inputs get dropped
+set_complete_grace_s = 3.0             # open a new run once all its files exist, or after this many seconds (if a card/TTL isn't recorded)
+read_only_closed_files = true          # only read a file set once the DAQ is done with it
+file_quiet_minutes = 1.0               # (none of its files modified for this long)
+n_channels = 64
+
+[processing]
+block_seconds = 0.25            # DAQ time processed per step
+trend_interval_seconds = 10.0   # DAQ time per point in the trend plots
+max_backlog_seconds = 20.0      # if the monitor falls this far behind the DAQ, it skips ahead to the newest data
+start_from = "latest"           # "latest" or "beginning" of the newest run in data_dir
+poll_seconds = 0.2
+
+trigger_peaking_us = 16.0       # 20 samples
+trigger_gap_us = 4.0            # 5 samples
+trigger_sigma = 5.0             # threshold = trigger_sigma x RMS of the trigger filter
+noise_rms_iterations = 2        # 2 = the offline algorithm (RMS, then RMS again with a 2-sigma cut)
+dead_time_us = 160.0            # 200 samples
+energy_peaking_us = 52.0        # 65 samples
+energy_gap_us = 12.0            # 15 samples
+pre_trigger_us = 204.8          # 256 samples
+post_trigger_us = 204.8         # 256 samples
+default_decay_time_us = 100.0   # used for the pole-zero until we measure it from the laser pulses
+laser_match_window_us = 160.0   # triggers this close to a laser TTL rising edge get tagged as laser
+multiplicity_window_us = 25.0   # coincidence window for high-multiplicity (substrate) events
+high_multiplicity_threshold = 3 # this many pixels or more in coincidence counts as high multiplicity
+min_laser_events_for_fit = 200 # laser events a channel needs in a trend interval for its FWHM (largest peak only)
+pulse_height = "trapezoid"      # "trapezoid" or "optimum_filter" (see [optimum_filter]); also --pulse-height
+
+[optimum_filter]
+# Used when [processing] pulse_height = "optimum_filter". The template and noise PSD come from saler_of
+# (OptimumFilter). Every channel uses `default` unless it has its own entry under [optimum_filter.channels].
+# Piled-up events keep their trapezoid height, scaled to the OF scale.
+products_dir = "of_products"    # relative to the monitor's folder
+hint_halfwidth_us = 5.0         # how far around the trigger's onset to search for the pulse
+subsample_steps = 8             # sub-sample grid for the peak, in steps per sample
+default = { template = "s2_template_ch32_4096.npz", psd = "s2_psd_ch32.npz", psd_key = "psd_off_4096" }
+# [optimum_filter.channels]     # per-pixel products, e.g.
+# "32" = { template = "s2_template_ch32_4096.npz", psd = "s2_psd_ch32.npz", psd_key = "psd_off_4096" }
+
+[spectra]
+range_V = "auto"                # "auto" (fixed after auto_range_intervals trend intervals) or [low, high] in volts
+auto_range_intervals = 3
+n_bins = 1000
+bucket_seconds = 60.0           # time granularity for "last N minutes"
+max_buckets = 120               # memory is n_channels x 4 x n_bins x 4 bytes per bucket (about 1 MB)
+
+[display]
+host = "127.0.0.1"              # "0.0.0.0" lets other control-room machines view the monitor
+port = 8050
+refresh_ms = 2000
+max_points_per_trace = 500
+channel_label_offset = 0        # SALER numbers its channels 0..63
+array_rows = 8                  # PLACEHOLDER pixel-map geometry, to be replaced with the real SALER array map
+array_cols = 8
+array_map = []                  # optional explicit map, array_map[row][col] = 0-based channel index (-1 = empty)
+practice_data = false           # forces the PRACTICE DATA watermark (it's also set automatically from file properties)

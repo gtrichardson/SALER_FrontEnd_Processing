@@ -1,0 +1,21 @@
+# Overlay for replaying the recorded DAQ files in ExampleData with the copy mock. Layer it over pxie4311.toml:
+#   python -m saler_monitor.mock --mode copy --source ExampleData --config config/pxie4311.toml --match 1mhz \
+#          --out <scratch> --realtime-factor 0.05 --max-seconds-per-set 10 --keep-sets 2
+#   python -m saler_monitor --config config/pxie4311.toml --config config/example_data.toml \
+#          --data-dir <scratch> --from-start
+# This isn't meant for the live DAQ.
+
+[daq]
+# The mock writes small files, so a short quiet time is enough.
+file_quiet_minutes = 0.25
+# ExampleData went through the older v1 adapter board
+adapter_board = "v1"
+
+[processing]
+# The mock copies slower than real time to spare the disk, so the trend points are shorter here.
+trend_interval_seconds = 1.0
+max_backlog_seconds = 10.0
+
+[spectra]
+bucket_seconds = 5.0
+max_buckets = 240

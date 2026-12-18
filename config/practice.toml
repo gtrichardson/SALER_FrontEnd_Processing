@@ -1,0 +1,20 @@
+# Overrides for testing against the mock DAQ (python -m saler_monitor.mock).
+# The mock writes data slower than real time to spare the disk, so DAQ time advances
+# slowly. For that reason the trend and spectrum buckets are shorter here.
+
+[daq]
+# The mock writes small files, so a short quiet time is enough.
+file_quiet_minutes = 0.25
+data_dir = "practice_live_data"
+
+[processing]
+trend_interval_seconds = 1.0
+max_backlog_seconds = 10.0
+start_from = "beginning"
+
+[spectra]
+bucket_seconds = 5.0
+max_buckets = 240
+
+[display]
+practice_data = true
