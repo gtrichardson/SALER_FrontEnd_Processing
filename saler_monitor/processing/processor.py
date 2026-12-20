@@ -18,7 +18,7 @@ CATEGORY_NAMES = ["Laser", "Beam on", "Beam off (physics)", "High multiplicity"]
 @dataclass
 class Block:
     """An aligned chunk of raw data from one file set."""
-    signals: np.ndarray            # (n_channels, n) raw ADC codes (int16 or int32)
+    signals: np.ndarray            # (n_channels, n) raw ADC codes (int16 or int32). Rows no file fills are undefined
     laser: np.ndarray | None       # (n,) TTL or None
     beam: np.ndarray | None        # (n,) TTL or None
     start_index: int               # index of the first sample within its file set
@@ -202,6 +202,7 @@ class BlockProcessor:
             i = idx[np.argmax(ev_on[idx])]
             on = int(ev_on[i])
             seg = buf[:, on - p.pre:on + p.post].astype(np.float64)
+            seg[~blk.active] = 0.0  # these rows may be uninitialised, and they aren't plotted anyway
             seg -= seg[:, :nb].mean(axis=1, keepdims=True)
             last_waves[k] = WaveSnapshot(
                 category=k, t_epoch=float(t_ev[i]), trigger_ch=int(chans[i]), ph_V=float(ev_ph[i]),
@@ -210,7 +211,12 @@ class BlockProcessor:
 
         # Bookkeeping for the next block
         keep = min(self.carry, n_buf)
-        self._carry = buf[:, n_buf - keep:]
+        # We copy the tail (so the block itself can be freed) and zero this block's part of it for the inactive
+        # rows, since those may be uninitialised. If such a row shows up later in the set, it starts from zeros.
+        carry = buf[:, n_buf - keep:].copy()
+        if not blk.active.all():
+            carry[~blk.active, max(keep - n_new, 0):] = 0
+        self._carry = carry
         self._carry_laser = lbuf[n_buf - keep:]
         self._carry_beam = bbuf[n_buf - keep:] if bbuf is not None else None
         self._processed_until = buf_abs0 + max(accept_hi, accept_lo)

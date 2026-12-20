@@ -483,21 +483,7 @@ class RunWatcher:
         laser = self._ttl(cs.laser_reader, n, self.laser_line, "laser")
         beam = self._ttl(cs.beam_reader, n, self.beam_line, "beam gate")
         dtype = np.result_type(*[s.dtype for _, s in sigs])
-        # only zero the rows no file fills
-        signals = np.empty((self.n_channels, n), dtype=dtype)
-        active = np.zeros(self.n_channels, dtype=bool)
-        for k, s in sigs:
-            rows = cs.rows[k]
-            if rows.shape[0] != s.shape[0]:  # the layout showed up after we opened the set
-                rows = cs.rows[k] = self._channel_rows(k, cs.signal_readers[k])
-            ok = rows < self.n_channels
-            signals[rows[ok]] = s[ok]
-            active[rows[ok]] = True
-        if not active.all():
-            signals[~active] = 0
-        if self.input_map is not None and (self.row_sign < 0).any():
-            neg = np.flatnonzero((self.row_sign < 0) & active)
-            signals[neg] = -signals[neg]  # inputs wired with + and - swapped
+        signals, active = self._assemble(cs, sigs, n, dtype)
         if self.drop_flat_inputs and cs.no_data is None and n >= 100:
             self._find_unconnected(cs, signals, active)
         if cs.no_data is not None:
@@ -508,10 +494,35 @@ class RunWatcher:
         self._started = True
         return blk
 
+    def _assemble(self, cs: FileSet, sigs: list, n: int, dtype) -> tuple[np.ndarray, np.ndarray]:
+        """Puts each file's channels on their monitor rows. Returns (signals, active).
+
+        Each row is copied once, straight from its file's chunk. Rows that no file fills are left
+        uninitialised (active stays False for them), so nothing downstream may read those.
+        """
+        signals = np.empty((self.n_channels, n), dtype=dtype)
+        active = np.zeros(self.n_channels, dtype=bool)
+        for k, s in sigs:
+            rows = cs.rows[k]
+            if rows.shape[0] != s.shape[0]:  # the layout showed up after we opened the set
+                rows = cs.rows[k] = self._channel_rows(k, cs.signal_readers[k])
+            for row, src in zip(rows.tolist(), s, strict=True):
+                if row >= self.n_channels:  # an input that carries no detector channel
+                    continue
+                if self.row_sign[row] < 0:  # wired with + and - swapped, so we negate while copying
+                    # (in the block's dtype, so that -32768 from an int16 file becomes +32768 in an int32 block)
+                    np.negative(src, out=signals[row], dtype=dtype)
+                else:
+                    signals[row] = src
+                active[row] = True
+        return signals, active
+
     def _find_unconnected(self, cs: FileSet, signals: np.ndarray, active: np.ndarray):
         """Marks the inputs that carry no data in this set, using its first block.
         """
-        flat = active & (signals.max(axis=1) == signals.min(axis=1))
+        flat = np.zeros(self.n_channels, dtype=bool)
+        for row in np.flatnonzero(active):  # the other rows are uninitialised
+            flat[row] = signals[row].max() == signals[row].min()
         cs.no_data = flat
         if flat.any():
             parts = []
