@@ -154,7 +154,6 @@ class FileSet:
     laser_reader: TdmsStreamReader | None
     beam_reader: TdmsStreamReader | None
     rows: list[np.ndarray] = field(default_factory=list)  # for each signal reader, each file channel's monitor channel
-    buffers: dict = field(default_factory=dict)  # id(reader) -> list[np.ndarray]
     index: int = 0                               # aligned samples we've already handed out
     props_complete: bool = False                 # we've read every signal file's metadata
     no_data: np.ndarray | None = None            # inputs found flat at the start of the set (None = not checked yet)
@@ -226,7 +225,6 @@ class RunWatcher:
         las = TdmsStreamReader(roles[self.laser_role], self.ttl_dtype, 1) if self.laser_role in roles else None
         beam = TdmsStreamReader(roles[self.beam_role], self.ttl_dtype, 1) if self.beam_role in roles else None
         fs = FileSet(info, info.sort_time, sig, las, beam)
-        fs.buffers = {id(r): [] for r in fs.readers}
         self._read_properties(fs)
         missing = [r for r in self.signal_roles if r not in roles]
         missing += [r for r, rd in ((self.laser_role, las), (self.beam_role, beam)) if r and rd is None]
@@ -375,8 +373,11 @@ class RunWatcher:
             return False
         return time.time() - first >= self.set_grace_s
 
-    def _maybe_switch(self) -> bool:
-        """Moves to the next set once the current one has nothing left and a newer set exists."""
+    def _maybe_switch(self, more_left: bool = False) -> bool:
+        """Moves to the next set once the current one has nothing left and a newer set exists.
+
+        ``more_left`` says that a file of the current set still holds more than a block of unread data.
+        """
         sets = scan_set_infos(self.data_dir, self.pattern)
         sets = [s for s in sets if any(r in s.roles for r in self.signal_roles) and self._set_ready(s)]
         if self.current is None:
@@ -398,7 +399,7 @@ class RunWatcher:
                 if now is not None and set(now.roles) - set(cur.roles):
                     self.current = self._open_set(now)
             return False
-        if any(r.available() > 0 for r in self.current.readers):
+        if more_left:
             return False
         opened = self._open_set(newer[0])
         if opened is None:
@@ -412,30 +413,16 @@ class RunWatcher:
                    and self._set_ready(s) for s in scan_set_infos(self.data_dir, self.pattern))
 
     # ---------------------------------------------------------------- data
-    def _fill(self, max_samples: int):
-        cs = self.current
+    def _log_reader_errors(self, cs: FileSet):
         for r in cs.readers:
-            have = sum(a.shape[1] for a in cs.buffers[id(r)])
-            if have < max_samples:
-                a = r.read(max_samples - have)
-                if a is not None and a.shape[1]:
-                    cs.buffers[id(r)].append(a)
             if r.error:
                 self.messages.append(r.error)
                 r.error = None
 
-    def _take(self, r: TdmsStreamReader, n: int) -> np.ndarray:
-        buf = self.current.buffers[id(r)]
-        arr = buf[0] if len(buf) == 1 else np.concatenate(buf, axis=1)
-        out, rest = arr[:, :n], arr[:, n:]
-        self.current.buffers[id(r)] = [rest] if rest.shape[1] else []
-        return out
-
-    def _ttl(self, r: TdmsStreamReader | None, n: int, line: str, what: str) -> np.ndarray | None:
+    def _ttl(self, r: TdmsStreamReader | None, arr: np.ndarray | None, line: str, what: str) -> np.ndarray | None:
         """The configured line of a TTL file, or None (if there's no file, or the line isn't in it)."""
         if r is None:
             return None
-        arr = self._take(r, n)
         if not line:
             return arr[0]
         want = line.strip("/").lower()
@@ -462,28 +449,64 @@ class RunWatcher:
                                      f"quiet for {self.quiet_s / 60:g} min")
             return None
         self._held = False
-        self._fill(max_samples)
         cs = self.current
+        # We count what each file has ready (only up to one sample past a block, which is all we need to know)
+        # and read nothing yet, so that every file can then be read for exactly the same n samples.
+        avail = [r.available(max_samples + 1) for r in cs.readers]
+        self._log_reader_errors(cs)
         if not cs.props_complete and cs.index == 0:
             self._read_properties(cs)  # a file's metadata was still being written when we opened the set
-        n_av = min(sum(a.shape[1] for a in cs.buffers[id(r)]) for r in cs.readers)
+        n_av = min(min(avail), max_samples)
+        more_left = any(a > max_samples for a in avail)  # some file holds more than this block
         if n_av < min_samples:
             if n_av == 0:
-                if self._maybe_switch():
+                if self._maybe_switch(more_left):
                     return self.next_block(max_samples, min_samples)
                 return None
             # A finished set ends with a remainder shorter than min_samples. We hand it out once a
             # newer set exists and nothing more is arriving, since otherwise the watcher would wait forever.
             # (A closed set won't grow any more, so there we hand it out straight away.)
-            if not ((self.closed_only or self._newer_set_exists()) and not any(r.available() > 0 for r in cs.readers)):
+            if not ((self.closed_only or self._newer_set_exists()) and not more_left):
                 return None
-        n = min(n_av, max_samples)
+        n = n_av
         present = cs.present_signal_readers
-        sigs = [(k, self._take(r, n)) for k, r in present]
-        laser = self._ttl(cs.laser_reader, n, self.laser_line, "laser")
-        beam = self._ttl(cs.beam_reader, n, self.beam_line, "beam gate")
-        dtype = np.result_type(*[s.dtype for _, s in sigs])
-        signals, active = self._assemble(cs, sigs, n, dtype)
+        maps = []
+        for k, r in present:
+            rows = cs.rows[k]
+            if rows.shape[0] != r.n_channels:  # the layout showed up after we opened the set
+                rows = cs.rows[k] = self._channel_rows(k, r)
+            if rows.shape[0] != r.n_channels:
+                for rd in cs.readers:  # we can't place this file's channels, so we move past the block and say so
+                    rd.skip(n)
+                cs.index += n
+                raise ValueError(f"{r.path.name} has {r.n_channels} channels, but {rows.shape[0]} rows were mapped")
+            maps.append(self._row_map(rows))
+        dtype = np.result_type(*[r.sample_dtype for _, r in present])
+        # Rows that no file fills are left uninitialised (active stays False for them), so nothing downstream
+        # may read those.
+        signals = np.empty((self.n_channels, n), dtype=dtype)
+        active = np.zeros(self.n_channels, dtype=bool)
+        # Every file has to deliver all n samples, or the files would get out of step. If one comes up short
+        # (it's locked, or it changed under us), we put all the readers back and try again on the next poll.
+        states = [r.state() for r in cs.readers]
+        whole = True
+        for (k, r), (row_of, sign) in zip(present, maps):
+            if r.read_into(signals, row_of, sign, n) != n:
+                whole = False
+                break
+            active[row_of[row_of >= 0]] = True
+        ttl = {}
+        for r in (cs.laser_reader, cs.beam_reader):
+            if whole and r is not None:
+                ttl[id(r)] = r.read_exact(n)
+                whole = ttl[id(r)] is not None and ttl[id(r)].shape[1] == n
+        self._log_reader_errors(cs)
+        if not whole:
+            for r, st in zip(cs.readers, states):
+                r.restore(st)
+            return None
+        laser = self._ttl(cs.laser_reader, ttl.get(id(cs.laser_reader)), self.laser_line, "laser")
+        beam = self._ttl(cs.beam_reader, ttl.get(id(cs.beam_reader)), self.beam_line, "beam gate")
         if self.drop_flat_inputs and cs.no_data is None and n >= 100:
             self._find_unconnected(cs, signals, active)
         if cs.no_data is not None:
@@ -494,28 +517,12 @@ class RunWatcher:
         self._started = True
         return blk
 
-    def _assemble(self, cs: FileSet, sigs: list, n: int, dtype) -> tuple[np.ndarray, np.ndarray]:
-        """Puts each file's channels on their monitor rows. Returns (signals, active).
-
-        Each row is copied once, straight from its file's chunk. Rows that no file fills are left
-        uninitialised (active stays False for them), so nothing downstream may read those.
-        """
-        signals = np.empty((self.n_channels, n), dtype=dtype)
-        active = np.zeros(self.n_channels, dtype=bool)
-        for k, s in sigs:
-            rows = cs.rows[k]
-            if rows.shape[0] != s.shape[0]:  # the layout showed up after we opened the set
-                rows = cs.rows[k] = self._channel_rows(k, cs.signal_readers[k])
-            for row, src in zip(rows.tolist(), s, strict=True):
-                if row >= self.n_channels:  # an input that carries no detector channel
-                    continue
-                if self.row_sign[row] < 0:  # wired with + and - swapped, so we negate while copying
-                    # (in the block's dtype, so that -32768 from an int16 file becomes +32768 in an int32 block)
-                    np.negative(src, out=signals[row], dtype=dtype)
-                else:
-                    signals[row] = src
-                active[row] = True
-        return signals, active
+    def _row_map(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """For the channels of one signal file: the monitor row each one goes to (-1 if it carries no detector
+        channel) and its sign (-1 if the input is wired with + and - swapped)."""
+        row_of = np.where(rows < self.n_channels, rows, -1).astype(np.int64)
+        sign = np.where(row_of >= 0, self.row_sign[np.maximum(row_of, 0)], 1).astype(np.int64)
+        return row_of, sign
 
     def _find_unconnected(self, cs: FileSet, signals: np.ndarray, active: np.ndarray):
         """Marks the inputs that carry no data in this set, using its first block.
@@ -537,7 +544,7 @@ class RunWatcher:
         if self.current is None:
             return 0
         cs = self.current
-        return min(r.available() + sum(a.shape[1] for a in cs.buffers[id(r)]) for r in cs.readers)
+        return min(r.available() for r in cs.readers)
 
     def skip_rest_of_set(self) -> int:
         """Drops everything left in the current set, and returns how many samples it skipped. 
@@ -553,12 +560,7 @@ class RunWatcher:
         if n_skip <= 0:
             return 0
         for r in cs.readers:
-            buffered = sum(a.shape[1] for a in cs.buffers[id(r)])
-            if buffered >= n_skip:
-                self._take(r, n_skip)
-            else:
-                cs.buffers[id(r)] = []
-                r.skip(n_skip - buffered)
+            r.skip(n_skip)
         cs.index += n_skip
         return n_skip
 

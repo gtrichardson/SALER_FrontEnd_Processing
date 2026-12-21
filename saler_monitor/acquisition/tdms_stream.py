@@ -42,6 +42,52 @@ def deinterleave(rows: np.ndarray) -> np.ndarray:
         _deinterleave_kernel(np.ascontiguousarray(rows), out)
     return out
 
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _scatter_kernel(rows, out, row_of, sign, col0):
+    n, nch = rows.shape
+    tile = 2048  # as in _deinterleave_kernel
+    for t in prange((n + tile - 1) // tile):
+        r0 = t * tile
+        r1 = min(r0 + tile, n)
+        for c in range(nch):
+            d = row_of[c]
+            if d < 0:
+                continue
+            if sign[c] < 0:
+                for r in range(r0, r1):
+                    # We store the sample first and negate it in out's dtype. Negating rows[r, c] directly would
+                    # happen in the file's dtype, and then -32768 from an int16 file stays -32768 in an int32 block.
+                    out[d, col0 + r] = rows[r, c]
+                    out[d, col0 + r] = -out[d, col0 + r]
+            else:
+                for r in range(r0, r1):
+                    out[d, col0 + r] = rows[r, c]
+
+
+def scatter(rows: np.ndarray, out: np.ndarray, row_of: np.ndarray, sign: np.ndarray, col0: int = 0):
+    """Writes interleaved rows (n, nch) straight into their place in out: out[row_of[c], col0 + r] = rows[r, c].
+
+    A channel with row_of[c] < 0 is dropped, and one with sign[c] < 0 is negated. So this does the
+    deinterleave, the channel map and the polarity flip in a single pass over the data.
+    """
+    if rows.size:
+        _scatter_kernel(rows, out, row_of, sign, col0)
+
+
+def copy_rows(arr: np.ndarray, out: np.ndarray, row_of: np.ndarray, sign: np.ndarray, col0: int = 0):
+    """The same as scatter(), but for data that's already one row per channel, arr (nch, n)."""
+    n = arr.shape[1]
+    for c, d in enumerate(row_of.tolist()):
+        if d < 0:
+            continue
+        if sign[c] < 0:
+            np.negative(arr[c], out=out[d, col0:col0 + n], dtype=out.dtype)
+        else:
+            out[d, col0:col0 + n] = arr[c]
+
+
 class TdmsStreamReader:
     def __init__(self, path: str | os.PathLike, fallback_dtype="int16", fallback_channels: int | None = None):
         self.path = Path(path)
@@ -53,6 +99,10 @@ class TdmsStreamReader:
         self._seg_layout_done = False  # we've applied the current segment's metadata
         self.samples_read = 0        # total samples per channel returned or skipped so far
         self.error: str | None = None
+        self._buf = bytearray()      # raw bytes of the latest read_into (reused, so we don't allocate per block)
+        # Decoded samples (nch, m) that a read had to take but nobody asked for yet. This only happens with
+        # non-interleaved data, which comes in whole chunks.
+        self._pending: np.ndarray | None = None
 
     # -- public ------------------------------------------------------------------------------
     @property
@@ -86,6 +136,53 @@ class TdmsStreamReader:
             out.append(m[2].replace("''", "'") if m else c.path)
         return out
 
+    @property
+    def sample_dtype(self) -> np.dtype:
+        """The dtype read() returns for the data at the current position."""
+        layout = self._layout or SegmentLayout()
+        if layout.channels and layout.channels[0].daqmx and layout.channels[0].daqmx_raw_width \
+                and any(c.daqmx_bit >= 0 for c in layout.channels):
+            return np.dtype(np.uint8)  # digital lines come out as one 0/1 byte per sample
+        return layout.dtype(self.fallback_dtype)
+
+    def state(self) -> tuple:
+        """Where the reader is in the file. Hand it to restore() to go back there."""
+        return (self._seg_start, self._consumed, self._layout, self._seg_layout_done, self.samples_read, self._pending)
+
+    def restore(self, state: tuple):
+        (self._seg_start, self._consumed, self._layout, self._seg_layout_done, self.samples_read, self._pending) = state
+
+    def read_into(self, out: np.ndarray, row_of: np.ndarray, sign: np.ndarray, n: int, col0: int = 0) -> int:
+        """Reads up to ``n`` new samples straight into ``out``, and returns how many it wrote.
+
+        Channel c of the file goes to out[row_of[c], col0:col0 + n] (negated if sign[c] < 0, dropped if
+        row_of[c] < 0). The samples are the same ones read(n) would return, but they're written once, into
+        their final place, instead of going through a bytes object and a per-file array first.
+        """
+        done = self._take_pending(n, out, row_of, sign, col0)
+        if done < n:
+            got = self._walk(n - done, mode="into", sink=(out, row_of, sign, col0 + done))
+            done += min(got, n - done)
+        return done
+
+    def read_exact(self, n: int) -> np.ndarray | None:
+        """Like read(n), but never returns more than ``n`` samples (read() can, for non-interleaved data)."""
+        parts = []
+        have = 0
+        if self._pending is not None:
+            parts.append(self._pending[:, :n])
+            have = parts[0].shape[1]
+            self._pending = self._pending[:, n:] if self._pending.shape[1] > n else None
+        if have < n:
+            a = self.read(n - have)
+            if a is not None:
+                if a.shape[1] > n - have:
+                    a, self._pending = a[:, :n - have], a[:, n - have:]
+                parts.append(a)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1)
+
     def read(self, max_samples: int | None = None) -> np.ndarray | None:
         """Returns the new complete samples as an array of shape (n_channels, n), or None."""
         out = self._walk(max_samples, mode="read")
@@ -95,11 +192,24 @@ class TdmsStreamReader:
 
     def skip(self, n_samples: int) -> int:
         """Moves past up to ``n_samples`` samples without decoding them, and returns how many it skipped."""
-        return self._walk(n_samples, mode="skip")
+        done = 0
+        if self._pending is not None:
+            done = min(n_samples, self._pending.shape[1])
+            self._pending = self._pending[:, done:] if self._pending.shape[1] > done else None
+        if done < n_samples:
+            done += self._walk(n_samples - done, mode="skip")
+        return done
 
-    def available(self) -> int:
-        """The number of complete samples per channel that are ready but haven't been read yet."""
-        return self._walk(None, mode="count")
+    def available(self, limit: int | None = None) -> int:
+        """The number of complete samples per channel that are ready but haven't been read yet.
+
+        With ``limit`` we stop counting once we've reached it, so the answer is only exact below the limit.
+        That saves walking every remaining segment when all we need to know is whether a block is there.
+        """
+        held = self._pending.shape[1] if self._pending is not None else 0
+        if limit is not None and held >= limit:
+            return held
+        return held + self._walk(None if limit is None else limit - held, mode="count")
 
     def probe(self) -> bool:
         """Parses the first segment's metadata (if it's there) without consuming any data."""
@@ -118,10 +228,55 @@ class TdmsStreamReader:
         dt = layout.dtype(self.fallback_dtype)
         return nch * dt.itemsize, dt, nch
 
-    def _walk(self, budget: int | None, mode: str):
-        """Walks the file from the current position. ``mode`` is 'read', 'skip' or 'count'.
+    def _take_pending(self, n: int, out, row_of, sign, col0: int) -> int:
+        if self._pending is None:
+            return 0
+        k = min(n, self._pending.shape[1])
+        copy_rows(self._pending[:, :k], out, row_of, sign, col0)
+        self._pending = self._pending[:, k:] if self._pending.shape[1] > k else None
+        return k
 
-        'count' doesn't consume anything, since we restore the reader's state afterwards.
+    def _raw_into(self, f, nbytes: int, layout: SegmentLayout, dt: np.dtype, nch: int, interleaved: bool,
+                  unit_samples: int, sink: tuple, done: int, want: int) -> bool:
+        """Reads ``nbytes`` of raw data at the file position into the sink of read_into. False on a short read.
+
+        ``done`` samples of this call are already in place, and ``want`` more are wanted.
+        """
+        out, row_of, sign, col0 = sink
+        if row_of.shape[0] != nch:
+            raise TdmsFormatError(f"the file has {nch} channels here, but {row_of.shape[0]} were expected")
+        if len(self._buf) < nbytes:
+            self._buf = bytearray(nbytes)  # a new one instead of a resize, which numpy views on the old one would block
+        view = memoryview(self._buf)[:nbytes]
+        if f.readinto(view) < nbytes:
+            return False
+        daqmx = bool(layout.channels and layout.channels[0].daqmx and layout.channels[0].daqmx_raw_width)
+        if daqmx:
+            width = layout.channels[0].daqmx_raw_width
+            dense = (not any(c.daqmx_bit >= 0 for c in layout.channels) and width == nch * dt.itemsize
+                     and [c.daqmx_byte_offset for c in layout.channels] == list(range(0, width, dt.itemsize)))
+        else:
+            dense = interleaved or nch == 1
+        if dense:
+            if not np.can_cast(dt, out.dtype, "safe"):
+                raise TdmsFormatError(f"the data type changed to {dt} inside a block of {out.dtype}")
+            scatter(np.frombuffer(view, dtype=dt).reshape(-1, nch), out, row_of, sign, col0 + done)
+            return True
+        # Everything else (digital lines, DAQmx rows with gaps, non-interleaved data) is decoded as before and
+        # then copied row by row. Non-interleaved data comes in whole chunks, so we keep what wasn't asked for.
+        arr = self._decode(bytes(view), layout, dt, nch, interleaved, unit_samples)
+        if not np.can_cast(arr.dtype, out.dtype, "safe"):
+            raise TdmsFormatError(f"the data type changed to {arr.dtype} inside a block of {out.dtype}")
+        copy_rows(arr[:, :want], out, row_of, sign, col0 + done)
+        if arr.shape[1] > want:
+            self._pending = arr[:, want:]
+        return True
+
+    def _walk(self, budget: int | None, mode: str, sink: tuple | None = None):
+        """Walks the file from the current position. ``mode`` is 'read', 'into', 'skip' or 'count'.
+
+        'count' doesn't consume anything, since we restore the reader's state afterwards. 'into' is 'read'
+        writing straight into the sink of read_into.
         """
         saved = (self._seg_start, self._consumed, self._layout, self._seg_layout_done, self.samples_read)
         chunks: list[np.ndarray] = []
@@ -173,6 +328,11 @@ class TdmsStreamReader:
                                 if len(buf) < nbytes:
                                     break
                                 chunks.append(self._decode(buf, layout, dt, nch, lead.interleaved, unit_samples))
+                            elif mode == "into":
+                                f.seek(raw_start + self._consumed)
+                                if not self._raw_into(f, nbytes, layout, dt, nch, lead.interleaved, unit_samples,
+                                                      sink, total, budget - total):
+                                    break
                             self._consumed += nbytes
                             total += n_units * unit_samples
                         if not (complete and raw_len - self._consumed < unit):
@@ -195,7 +355,7 @@ class TdmsStreamReader:
                 self._seg_layout_done = False
             return total
         self.samples_read += total
-        if mode == "skip":
+        if mode in ("skip", "into"):
             return total
         return chunks
 
