@@ -46,7 +46,10 @@ def reduce_run(cfg: dict, verbose: bool = True) -> dict:
         for m in watcher.messages:
             log(m)
         watcher.messages.clear()
-        blk = watcher.next_block(int(block_s * watcher.fs))
+        # The block is read behind room for the processor's carry and into a reused array. We're done with
+        # each block before we ask for the next, so that's safe here.
+        blk = watcher.next_block(int(block_s * watcher.fs), head=proc.carry if proc is not None else 0,
+                                 reuse=True)
         if blk is None:
             # Nothing to read right now. Offline that means we're done, unless a set is still waiting
             # out file_quiet_minutes (then the DAQ may still be writing it, so we wait too).

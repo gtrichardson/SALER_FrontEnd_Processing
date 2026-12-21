@@ -4,6 +4,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass, field
 
+import numba
 import numpy as np
 
 from ..config import SampleParams
@@ -27,6 +28,9 @@ class Block:
     set_id: str
     active: np.ndarray             # (n_channels,) bool, True if the channel exists in the data
     saturation: tuple = (-32768.0, 32767.0)  # a sample at or beyond these raw codes counts as saturated
+    # The array signals was read into, if it has spare columns in front (signals is then its last n columns).
+    # The processor writes its carry into those columns.
+    buffer: np.ndarray | None = None
 
     @property
     def n(self) -> int:
@@ -97,6 +101,7 @@ class BlockProcessor:
         self.carry = self.acc_pre + self.acc_post + 2 * params.trig_L + params.trig_G
         self.of_ratio = np.full(n_channels, np.nan)  # OF amplitude / trapezoid height, from clean events
         self.of_counts = np.zeros(4, dtype=np.int64)  # events per dsp.OF_* flag since we started
+        self._scratch = None  # the DSP kernel's work arrays, kept between blocks (see _dsp_scratch)
         self.reset()
 
     def reset(self):
@@ -107,6 +112,33 @@ class BlockProcessor:
         self._next_index = None
         self._processed_until = None
         self._last_onset_abs = np.full(self.nch, -10**12, dtype=np.int64)
+
+    def _dsp_scratch(self, n_buf: int) -> tuple:
+        """The work arrays for dsp.process_block, one row per numba thread. We only make new ones if the buffer
+        got longer or there are more threads."""
+        n_threads = int(numba.config.NUMBA_NUM_THREADS)
+        s = self._scratch
+        if s is None or s[0].shape[0] < n_threads or s[0].shape[1] < n_buf:
+            s = self._scratch = dsp.process_channel_scratch(n_buf, self.p.pre, self.p.post, n_threads)
+        return s
+
+    def _join_carry(self, blk: Block) -> np.ndarray:
+        """Returns the carry followed by the block's new samples, as one array.
+
+        If the block was read with room for the carry in front (Block.buffer), we copy the carry there, which
+        is a few hundred samples per channel. Otherwise we have to copy the carry and the whole block into a
+        new array, which took about 5 ms for 64 channels."""
+        carry, sig, full = self._carry, blk.signals, blk.buffer
+        head = carry.shape[1]
+        if (full is not None and full.dtype == carry.dtype and full.flags.c_contiguous
+                and full.shape == (carry.shape[0], head + sig.shape[1])):
+            tail = full[:, head:]
+            # signals has to be exactly the part of the buffer behind the head (same memory, same layout)
+            if (tail.dtype == sig.dtype and tail.strides == sig.strides
+                    and tail.__array_interface__["data"][0] == sig.__array_interface__["data"][0]):
+                full[:, :head] = carry
+                return full
+        return np.concatenate([carry, sig], axis=1)
 
     def process(self, blk: Block) -> BlockResult:
         p = self.p
@@ -119,7 +151,7 @@ class BlockProcessor:
         laser = blk.laser if blk.laser is not None else np.zeros(n_new, np.int8)
         beam = blk.beam
         if self._carry is not None:
-            buf = np.concatenate([self._carry, sig], axis=1)
+            buf = self._join_carry(blk)
             lbuf = np.concatenate([self._carry_laser, laser])
             bbuf = np.concatenate([self._carry_beam, beam]) if beam is not None and self._carry_beam is not None \
                 else beam
@@ -143,7 +175,8 @@ class BlockProcessor:
             dsp.process_block(
                 buf, accept_lo, max(accept_hi, accept_lo), carry_len, last_onset,
                 blk.active, p.trig_L, p.trig_G, p.trig_sigma, p.noise_iters, p.dead, p.en_L, p.en_G,
-                p.pre, p.post, self.tau, max_trig, float(blk.saturation[0]), float(blk.saturation[1]))
+                p.pre, p.post, self.tau, max_trig, float(blk.saturation[0]), float(blk.saturation[1]),
+                self._dsp_scratch(n_buf))
 
         # Flatten the events
         chans = np.repeat(np.arange(nch), n_trig)
