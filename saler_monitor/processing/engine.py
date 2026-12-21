@@ -98,7 +98,10 @@ class MonitorEngine(threading.Thread):
                 self.watcher.messages.clear()
 
                 fs = self.watcher.fs
-                blk = self.watcher.next_block(int(block_s * fs))
+                # The block is read behind room for the processor's carry and into a reused array. We're done
+                # with each block before we ask for the next, so that's safe here.
+                head = self.processor.carry if self.processor is not None else 0
+                blk = self.watcher.next_block(int(block_s * fs), head=head, reuse=True)
                 if blk is None:
                     n_pend, wait_s = self.watcher.pending()
                     if self.watcher.current is None:

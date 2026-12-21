@@ -195,6 +195,7 @@ class RunWatcher:
         self.closed_only = bool(d.get("read_only_closed_files", True))
         self.quiet_s = 60.0 * float(d.get("file_quiet_minutes", 1.0))
         self._held = False  # we're holding off on the current set because one of its files changed again
+        self._block_buf = None  # the array of the last block read with reuse=True
         board = str(d.get("adapter_board", "v2")).lower()
         if board not in INPUT_MAPS:
             raise ValueError(f"[daq] adapter_board must be one of {sorted(INPUT_MAPS)}, not {board!r}")
@@ -437,7 +438,17 @@ class RunWatcher:
                                  f"(channels: {', '.join(r.channel_paths) or 'none'}); treating it as absent")
         return None
 
-    def next_block(self, max_samples: int, min_samples: int | None = None) -> Block | None:
+    def next_block(self, max_samples: int, min_samples: int | None = None, head: int = 0,
+                   reuse: bool = False) -> Block | None:
+        """Returns the next aligned block of up to max_samples samples, or None if there's nothing to read yet.
+
+        head leaves that many spare columns in front of the samples (Block.buffer is then the whole array and
+        Block.signals the part behind the head). The processor puts its carry there, so it doesn't have to copy
+        the block to join the two.
+
+        reuse=True reads every block into the same array, which saves touching 64 MB of new memory per block.
+        A Block's signals are then only good until the next call (even one that returns None), so only a
+        caller that's done with each block before asking for the next may set it."""
         if self.current is None and not self._maybe_switch():
             return None
         min_samples = max_samples // 4 if min_samples is None else min_samples
@@ -461,7 +472,7 @@ class RunWatcher:
         if n_av < min_samples:
             if n_av == 0:
                 if self._maybe_switch(more_left):
-                    return self.next_block(max_samples, min_samples)
+                    return self.next_block(max_samples, min_samples, head, reuse)
                 return None
             # A finished set ends with a remainder shorter than min_samples. We hand it out once a
             # newer set exists and nothing more is arriving, since otherwise the watcher would wait forever.
@@ -484,14 +495,22 @@ class RunWatcher:
         dtype = np.result_type(*[r.sample_dtype for _, r in present])
         # Rows that no file fills are left uninitialised (active stays False for them), so nothing downstream
         # may read those.
-        signals = np.empty((self.n_channels, n), dtype=dtype)
+        head = max(int(head), 0)
+        shape = (self.n_channels, head + n)
+        if not reuse:
+            full = np.empty(shape, dtype=dtype)
+        else:
+            full = self._block_buf
+            if full is None or full.shape != shape or full.dtype != dtype:
+                full = self._block_buf = np.empty(shape, dtype=dtype)  # a new one, since a view can't be resized
+        signals = full[:, head:] if head else full
         active = np.zeros(self.n_channels, dtype=bool)
         # Every file has to deliver all n samples, or the files would get out of step. If one comes up short
         # (it's locked, or it changed under us), we put all the readers back and try again on the next poll.
         states = [r.state() for r in cs.readers]
         whole = True
         for (k, r), (row_of, sign) in zip(present, maps):
-            if r.read_into(signals, row_of, sign, n) != n:
+            if r.read_into(full, row_of, sign, n, head) != n:
                 whole = False
                 break
             active[row_of[row_of >= 0]] = True
@@ -512,7 +531,8 @@ class RunWatcher:
         if cs.no_data is not None:
             active &= ~cs.no_data
         blk = Block(signals=signals, laser=laser, beam=beam, start_index=cs.index, t0=cs.t0, fs=self.fs,
-                    set_id=cs.prefix, active=active, saturation=self.saturation_counts(dtype))
+                    set_id=cs.prefix, active=active, saturation=self.saturation_counts(dtype),
+                    buffer=full if head else None)
         cs.index += n
         self._started = True
         return blk
